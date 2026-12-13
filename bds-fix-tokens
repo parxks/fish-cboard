@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Replace BDS markdown-safe tokens with real characters.
+
+Usage:
+    bds-fix-tokens                 # walk current dir
+    bds-fix-tokens PATH            # walk PATH
+    bds-fix-tokens --check PATH    # dry run
+    bds-fix-tokens --list          # print token table and exit
+    echo 'ZXUNDERZXallZXUNDERZX' | bds-fix-tokens   # stdin -> stdout
+
+Walks all text files (not just .py), skips binaries and common
+vendor/cache dirs. Idempotent: running twice does nothing on second run.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+DQ = chr(34)
+SQ = chr(39)
+U = chr(95) + chr(95)
+STAR = chr(42)
+DOLLAR = chr(36)
+TICK = chr(96)
+SP = chr(32)
+
+TOKENS = [
+    ("ZXSP16ZX", SP * 16),
+    ("ZXSP12ZX", SP * 12),
+    ("ZXSP8ZX", SP * 8),
+    ("ZXSP4ZX", SP * 4),
+    ("ZXTRIPLEDQZX", DQ * 3),
+    ("ZXTRIPLESQZX", SQ * 3),
+    ("ZXTRIPLETICKZX", TICK * 3),
+    ("ZXSTARSTARZX", STAR * 2),
+    ("ZXSTARZX", STAR),
+    ("ZXUNDERZX", U),
+    ("ZXDOLLARZX", DOLLAR),
+    ("ZXTICKZX", TICK),
+    ("ZXLTZX", chr(60)),
+    ("ZXGTZX", chr(62)),
+    ("ZXAMPZX", chr(38)),
+    ("ZXPIPEZX", chr(124)),
+    ("ZXLBRACKETZX", chr(91)),
+    ("ZXRBRACKETZX", chr(93)),
+    ("ZXLBRACEZX", chr(123)),
+    ("ZXRBRACEZX", chr(125)),
+    ("ZXTILDEZX", chr(126)),
+    ("ZXCARETZX", chr(94)),
+    ("ZXBSLASHZX", chr(92)),
+    ("ZXHASHZX", chr(35)),
+    ("ZXATZX", chr(64)),
+    ("ZXDQZX", DQ),
+    ("ZXSQZX", SQ),
+    ("ZXDASHZX", chr(45)),
+    ("ZXPERCENTZX", chr(37)),
+    ("ZXBANGZX", chr(33)),
+]
+
+BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+    ".mp3", ".mp4", ".wav", ".flac", ".ogg", ".webm", ".m4a",
+    ".so", ".dll", ".dylib", ".exe", ".bin", ".o", ".a", ".lib",
+    ".pyc", ".pyo", ".class", ".wasm", ".obj",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".iso", ".img", ".dmg",
+}
+
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".bzr",
+    ".venv", "venv", "env", ".virtualenv", "virtualenv",
+    "node_modules",
+    "build", "dist", "target", "out", "bin", "obj",
+    U + "pycache" + U, ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".tox", ".nox", ".coverage",
+    ".idea", ".vscode", ".vs",
+    ".cache", ".npm", ".yarn", ".gradle", ".cargo", ".stack-work",
+    ".next", ".nuxt", ".svelte-kit", ".parcel-cache",
+}
+
+SELF_NAMES = {"bds-fix-tokens", "bds-fix-tokens.py"}
+
+def is_binary(path):
+    if path.suffix.lower() in BINARY_EXTS:
+        return True
+    try:
+        with path.open("rb") as f:
+            head = f.read(8192)
+    except OSError:
+        return True
+    return b"\x00" in head if head else False
+
+def walk(root, include_hidden=False):
+    root = Path(root)
+    if root.is_file():
+        yield root
+        return
+    for path in sorted(root.rglob("*")):
+        if any(d in path.parts for d in SKIP_DIRS):
+            continue
+        if not path.is_file():
+            continue
+        if path.name in SELF_NAMES:
+            continue
+        if not include_hidden and path.name.startswith("."):
+            continue
+        if is_binary(path):
+            continue
+        yield path
+
+def fix_text(text):
+    out = text
+    hits = {}
+    for token, char in TOKENS:
+        count = out.count(token)
+        if count:
+            hits[token] = count
+            out = out.replace(token, char)
+    return out, hits
+
+def describe_hits(hits):
+    return ", ".join(t + "x" + str(n) for t, n in sorted(hits.items()))
+
+def fix_file(path, check=False, quiet=False):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    new, hits = fix_text(text)
+    if not hits:
+        return False
+    if check:
+        if not quiet:
+            print("would fix: " + str(path) + "  " + describe_hits(hits))
+        return True
+    try:
+        path.write_text(new, encoding="utf-8")
+    except OSError:
+        return False
+    if not quiet:
+        print("fixed:     " + str(path) + "  " + describe_hits(hits))
+    return True
+
+def cmd_list():
+    print("Active tokens: " + str(len(TOKENS)))
+    for token, char in TOKENS:
+        print("  " + token.ljust(20) + " -> " + repr(char))
+
+def cmd_fix(root, check, quiet, include_hidden):
+    root = Path(root).resolve()
+    if not root.exists():
+        print("Not found: " + str(root), file=sys.stderr)
+        return 2
+    total = 0
+    changed = 0
+    for path in walk(root, include_hidden=include_hidden):
+        total += 1
+        if fix_file(path, check=check, quiet=quiet):
+            changed += 1
+    print()
+    print("Scanned: " + str(total))
+    print(("Would change: " if check else "Changed: ") + str(changed))
+    if changed == 0:
+        print("Nothing to fix (expected on second run).")
+    return 0
+
+def cmd_stdin(check):
+    text = sys.stdin.read()
+    new, hits = fix_text(text)
+    if not hits:
+        print("Nothing to fix.", file=sys.stderr)
+        return 0
+    if check:
+        print("Would fix: " + describe_hits(hits), file=sys.stderr)
+        return 0
+    sys.stdout.write(new)
+    return 0
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="bds-fix-tokens",
+        description="Replace BDS markdown-safe tokens with real characters.",
+    )
+    parser.add_argument(
+        "path", nargs="?", default=None,
+        help="file or directory to scan; omit to read stdin",
+    )
+    parser.add_argument(
+        "--check", action="store_true",
+        help="show what would change without writing",
+    )
+    parser.add_argument(
+        "--list", action="store_true",
+        help="print token table and exit",
+    )
+    parser.add_argument(
+        "--include-hidden", action="store_true",
+        help="include hidden files and dirs",
+    )
+    parser.add_argument(
+        "--quiet", "-q", action="store_true",
+        help="only print summary",
+    )
+    args = parser.parse_args()
+    if args.list:
+        cmd_list()
+        return 0
+    if args.path is None:
+        return cmd_stdin(args.check)
+    return cmd_fix(args.path, args.check, args.quiet, args.include_hidden)
+
+if globals().get(U + "name" + U) == U + "main" + U:
+    sys.exit(main())
+
